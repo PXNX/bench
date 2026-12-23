@@ -1,0 +1,875 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<style>
+  :root { color-scheme: dark; }
+  html, body { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; }
+  body {
+    position: relative;
+    background:
+      radial-gradient(ellipse 72% 62% at 50% 43%, #4a423c 0%, #2c2724 48%, #161311 100%);
+    -webkit-tap-highlight-color: transparent;
+  }
+  #stage { position: absolute; inset: 0; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
+
+/* -------------------------------------------------------------------------
+   Small math helpers
+   ------------------------------------------------------------------------- */
+const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+
+function smin(a, b, k) {
+  const h = Math.max(k - Math.abs(a - b), 0) / k;
+  return Math.min(a, b) - h * h * k * 0.25;
+}
+function smax(a, b, k) {
+  const h = Math.max(k - Math.abs(a - b), 0) / k;
+  return Math.max(a, b) + h * h * k * 0.25;
+}
+function sdEllipsoid(x, y, z, rx, ry, rz) {
+  const ax = x / rx, ay = y / ry, az = z / rz;
+  const k0 = Math.sqrt(ax * ax + ay * ay + az * az);
+  const bx = ax / rx, by = ay / ry, bz = az / rz;
+  const k1 = Math.sqrt(bx * bx + by * by + bz * bz);
+  if (k1 < 1e-9) return -Math.min(rx, ry, rz);
+  return k0 * (k0 - 1) / k1;
+}
+function sdRoundCone(px, py, pz, ax, ay, az, bx, by, bz, r1, r2) {
+  const bax = bx - ax, bay = by - ay, baz = bz - az;
+  const l2 = bax * bax + bay * bay + baz * baz;
+  const rr = r1 - r2;
+  const a2 = l2 - rr * rr;
+  const il2 = 1 / l2;
+  const pax = px - ax, pay = py - ay, paz = pz - az;
+  const y = pax * bax + pay * bay + paz * baz;
+  const z = y - l2;
+  const x2 = Math.max((pax * pax + pay * pay + paz * paz) * l2 - y * y, 0);
+  const y2 = y * y * l2;
+  const z2 = z * z * l2;
+  const k = Math.sign(rr) * rr * rr * x2;
+  if (Math.sign(z) * a2 * z2 > k) return Math.sqrt(x2 + z2) * il2 - r2;
+  if (Math.sign(y) * a2 * y2 < k) return Math.sqrt(x2 + y2) * il2 - r1;
+  return (Math.sqrt(x2 * a2 * il2) + y * rr) * il2 - r1;
+}
+
+/* -------------------------------------------------------------------------
+   Anatomical signed distance field
+   Coordinates: +y up, +z front, -z back, +x the figure's left (viewer right
+   from the front).  One unit is roughly 0.55 m; the fragment is about 1.8
+   units tall (waist to mid-thigh).
+   ------------------------------------------------------------------------- */
+const Y_TOP = 0.72;
+const Y_BOTTOM = -0.28;
+
+// y, half-width, front depth, back depth
+const TORSO_PROFILE = [
+  [-0.42, 0.285, 0.150, 0.174],
+  [-0.16, 0.316, 0.166, 0.202],
+  [ 0.02, 0.340, 0.179, 0.220],
+  [ 0.14, 0.336, 0.181, 0.218],
+  [ 0.28, 0.318, 0.176, 0.204],
+  [ 0.40, 0.288, 0.170, 0.184],
+  [ 0.50, 0.266, 0.164, 0.166],
+  [ 0.60, 0.246, 0.158, 0.153],
+  [ 0.70, 0.235, 0.152, 0.146],
+  [ 0.80, 0.228, 0.148, 0.142]
+];
+
+function sampleProfile(y, component) {
+  const P = TORSO_PROFILE;
+  if (y <= P[0][0]) return P[0][component];
+  if (y >= P[P.length - 1][0]) return P[P.length - 1][component];
+  for (let i = 0; i < P.length - 1; i++) {
+    const a = P[i], b = P[i + 1];
+    if (y <= b[0]) {
+      const t = (y - a[0]) / (b[0] - a[0]);
+      const p0 = P[Math.max(i - 1, 0)][component];
+      const p1 = a[component];
+      const p2 = b[component];
+      const p3 = P[Math.min(i + 2, P.length - 1)][component];
+      const t2 = t * t, t3 = t2 * t;
+      return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+    }
+  }
+  return P[P.length - 1][component];
+}
+
+function sdTorso(x, y, z) {
+  const rx = sampleProfile(y, 1);
+  const rz = z >= 0 ? sampleProfile(y, 2) : sampleProfile(y, 3);
+  const n = 2.35;
+  const q = Math.pow(
+    Math.pow(Math.abs(x) / rx, n) + Math.pow(Math.abs(z) / rz, n),
+    1.0 / n
+  );
+  return (q - 1) * Math.min(rx, rz);
+}
+
+function bodySDF(x, y, z) {
+  // One continuous trunk: waist, lower back, hips.
+  let d = sdTorso(x, y, z);
+
+  // Soft lower belly.
+  d = smin(d, sdEllipsoid(x, y - 0.235, z - 0.060, 0.202, 0.150, 0.126), 0.070);
+
+  // Buttocks: a full lower mass plus an upper-lateral mass per side.
+  let buttL = sdEllipsoid(x - 0.155, y - 0.092, z + 0.160, 0.160, 0.212, 0.165);
+  buttL = smin(buttL, sdEllipsoid(x - 0.162, y - 0.248, z + 0.102, 0.148, 0.134, 0.106), 0.055);
+  buttL = smin(buttL, sdEllipsoid(x - 0.125, y + 0.030, z + 0.155, 0.135, 0.155, 0.145), 0.040);
+  let buttR = sdEllipsoid(x + 0.155, y - 0.092, z + 0.160, 0.160, 0.212, 0.165);
+  buttR = smin(buttR, sdEllipsoid(x + 0.162, y - 0.248, z + 0.102, 0.148, 0.134, 0.106), 0.055);
+  buttR = smin(buttR, sdEllipsoid(x + 0.125, y + 0.030, z + 0.155, 0.135, 0.155, 0.145), 0.040);
+  d = smin(d, smin(buttL, buttR, 0.012), 0.060);
+
+  // Thighs: tapered, with a soft quadriceps and hamstring mass.
+  let thighL = sdRoundCone(x, y, z, 0.155, 0.120, 0.005, 0.190, -0.42, 0.005, 0.145, 0.105);
+  thighL = smin(thighL, sdEllipsoid(x - 0.170, y + 0.160, z - 0.047, 0.096, 0.225, 0.080), 0.060);
+  thighL = smin(thighL, sdEllipsoid(x - 0.160, y + 0.120, z + 0.055, 0.096, 0.190, 0.074), 0.050);
+  let thighR = sdRoundCone(x, y, z, -0.155, 0.120, 0.005, -0.190, -0.42, 0.005, 0.145, 0.105);
+  thighR = smin(thighR, sdEllipsoid(x + 0.170, y + 0.160, z - 0.047, 0.096, 0.225, 0.080), 0.060);
+  thighR = smin(thighR, sdEllipsoid(x + 0.160, y + 0.120, z + 0.055, 0.096, 0.190, 0.074), 0.050);
+  d = smin(d, thighL, 0.015);
+  d = smin(d, thighR, 0.015);
+
+  // Inguinal creases and sacral dimples.
+  d = smax(d, -sdRoundCone(x, y, z, 0.190, 0.310, 0.132, 0.058, 0.198, 0.166, 0.004, 0.008), 0.016);
+  d = smax(d, -sdRoundCone(x, y, z, -0.190, 0.310, 0.132, -0.058, 0.198, 0.166, 0.004, 0.008), 0.016);
+  d = smax(d, -sdEllipsoid(x - 0.055, y - 0.286, z + 0.190, 0.009, 0.012, 0.009), 0.012);
+  d = smax(d, -sdEllipsoid(x + 0.055, y - 0.286, z + 0.190, 0.009, 0.012, 0.009), 0.012);
+
+  // Restrained iliac crest and inguinal ligament ridges.
+  d = smin(d, sdRoundCone(x, y, z, 0.238, 0.368, 0.038, 0.176, 0.304, 0.126, 0.010, 0.016), 0.052);
+  d = smin(d, sdRoundCone(x, y, z, -0.238, 0.368, 0.038, -0.176, 0.304, 0.126, 0.010, 0.016), 0.052);
+  d = smin(d, sdRoundCone(x, y, z, 0.176, 0.304, 0.126, 0.048, 0.196, 0.166, 0.007, 0.004), 0.042);
+  d = smin(d, sdRoundCone(x, y, z, -0.176, 0.304, 0.126, -0.048, 0.196, 0.166, 0.007, 0.004), 0.042);
+
+  // Navel.
+  d = smax(d, -sdEllipsoid(x, y - 0.420, z - 0.168, 0.014, 0.019, 0.012), 0.011);
+
+  // Gluteal cleft.
+  d = smax(d, -sdEllipsoid(x, y - 0.040, z + 0.318, 0.030, 0.240, 0.075), 0.020);
+
+  // Gluteal fold emerges from the buttock / thigh union.
+
+  // The space between the two legs, right up to the crotch.
+  d = smax(d, -sdEllipsoid(x, y + 0.180, z, 0.060, 0.280, 0.315), 0.030);
+
+  // Waist and mid-thigh cuts, with a softly rounded rim.
+  d = smax(d, y - Y_TOP, 0.035);
+  d = smax(d, Y_BOTTOM - y, 0.025);
+  return d;
+}
+
+function bodyNormal(x, y, z, out) {
+  const e = 0.0025;
+  const nx = bodySDF(x + e, y, z) - bodySDF(x - e, y, z);
+  const ny = bodySDF(x, y + e, z) - bodySDF(x, y - e, z);
+  const nz = bodySDF(x, y, z + e) - bodySDF(x, y, z - e);
+  const il = 1 / (Math.hypot(nx, ny, nz) || 1);
+  out[0] = nx * il; out[1] = ny * il; out[2] = nz * il;
+}
+
+/* -------------------------------------------------------------------------
+   Swimwear region and shell
+   ------------------------------------------------------------------------- */
+function suitRegion(x, y, z) {
+  const theta = Math.atan2(x, z);
+  const c1 = Math.cos(theta);
+  const c2 = Math.cos(2 * theta);
+  const bottom = 0.1175 - 0.045 * c1 - 0.0425 * c2;
+  const top = 0.212;
+  let region = smax(y - top, bottom - y, 0.007);
+  // A tapered panel that follows the cleft all the way down.
+  const cleft = smax(
+    Math.sqrt((x / 0.032) * (x / 0.032) + ((y - 0.065) / 0.125) * ((y - 0.065) / 0.125)) - 1,
+    z + 0.015, 0.006
+  );
+  region = smin(region, cleft, 0.007);
+  return region;
+}
+
+function suitSDF(x, y, z) {
+  const b = bodySDF(x, y, z);
+  const band = y > 0.190 ? 0.0022 : 0.0;
+  const layer = b - (0.0060 + band);
+  const shellSolid = smax(layer, suitRegion(x, y, z), 0.030);
+  const gusset = sdEllipsoid(x, y - 0.070, z - 0.000, 0.055, 0.032, 0.082);
+  return smin(shellSolid, gusset, 0.012);
+}
+
+function suitNormal(x, y, z, out) {
+  const e = 0.0018;
+  const nx = suitSDF(x + e, y, z) - suitSDF(x - e, y, z);
+  const ny = suitSDF(x, y + e, z) - suitSDF(x, y - e, z);
+  const nz = suitSDF(x, y, z + e) - suitSDF(x, y, z - e);
+  const il = 1 / (Math.hypot(nx, ny, nz) || 1);
+  out[0] = nx * il; out[1] = ny * il; out[2] = nz * il;
+}
+
+/* -------------------------------------------------------------------------
+   Marching tetrahedra polygonizer
+   ------------------------------------------------------------------------- */
+function polygonize(fn, bounds, step) {
+  const min = bounds.min, max = bounds.max;
+  const nx = Math.max(2, Math.ceil((max[0] - min[0]) / step));
+  const ny = Math.max(2, Math.ceil((max[1] - min[1]) / step));
+  const nz = Math.max(2, Math.ceil((max[2] - min[2]) / step));
+  const sx = (max[0] - min[0]) / nx;
+  const sy = (max[1] - min[1]) / ny;
+  const sz = (max[2] - min[2]) / nz;
+  const mx = nx + 1, my = ny + 1, mz = nz + 1;
+  const N = mx * my * mz;
+  const field = new Float32Array(N);
+
+  let p = 0;
+  for (let iz = 0; iz < mz; iz++) {
+    const z = min[2] + iz * sz;
+    for (let iy = 0; iy < my; iy++) {
+      const y = min[1] + iy * sy;
+      for (let ix = 0; ix < mx; ix++) {
+        field[p++] = fn(min[0] + ix * sx, y, z);
+      }
+    }
+  }
+
+  const cornerIdx = new Int32Array(8);
+  const cornerPos = new Float64Array(24);
+  const cornerVal = new Float64Array(8);
+  const tets = [
+    [0, 1, 3, 7], [0, 3, 2, 7], [0, 2, 6, 7],
+    [0, 6, 4, 7], [0, 4, 5, 7], [0, 5, 1, 7]
+  ];
+  const positions = [];
+  const indices = [];
+  const vertexMap = new Map();
+  const edgeVertices = [];
+  const totalGrid = N;
+
+  function corner(ix, iy, iz) {
+    return ix + mx * (iy + my * iz);
+  }
+
+  function edgeVertex(ia, ib, fa, fb, ax, ay, az, bx, by, bz) {
+    const lo = ia < ib ? ia : ib;
+    const hi = ia < ib ? ib : ia;
+    const key = lo * totalGrid + hi;
+    let vi = vertexMap.get(key);
+    if (vi !== undefined) return vi;
+    const t = fa / (fa - fb);
+    const x = ax + (bx - ax) * t;
+    const y = ay + (by - ay) * t;
+    const z = az + (bz - az) * t;
+    vi = edgeVertices.length / 3;
+    edgeVertices.push(x, y, z);
+    vertexMap.set(key, vi);
+    return vi;
+  }
+
+  function emitTriangle(a, b, c, insideX, insideY, insideZ, outsideX, outsideY, outsideZ) {
+    const pa = [edgeVertices[a * 3], edgeVertices[a * 3 + 1], edgeVertices[a * 3 + 2]];
+    const pb = [edgeVertices[b * 3], edgeVertices[b * 3 + 1], edgeVertices[b * 3 + 2]];
+    const pc = [edgeVertices[c * 3], edgeVertices[c * 3 + 1], edgeVertices[c * 3 + 2]];
+    const abx = pb[0] - pa[0], aby = pb[1] - pa[1], abz = pb[2] - pa[2];
+    const acx = pc[0] - pa[0], acy = pc[1] - pa[1], acz = pc[2] - pa[2];
+    const fnx = aby * acz - abz * acy;
+    const fny = abz * acx - abx * acz;
+    const fnz = abx * acy - aby * acx;
+    const cx = (pa[0] + pb[0] + pc[0]) / 3;
+    const cy = (pa[1] + pb[1] + pc[1]) / 3;
+    const cz = (pa[2] + pb[2] + pc[2]) / 3;
+    const dx = outsideX - insideX, dy = outsideY - insideY, dz = outsideZ - insideZ;
+    const align = fnx * dx + fny * dy + fnz * dz;
+    if (align < 0) {
+      indices.push(a, c, b);
+    } else {
+      indices.push(a, b, c);
+    }
+  }
+
+  for (let iz = 0; iz < nz; iz++) {
+    for (let iy = 0; iy < ny; iy++) {
+      for (let ix = 0; ix < nx; ix++) {
+        const baseX = min[0] + ix * sx;
+        const baseY = min[1] + iy * sy;
+        const baseZ = min[2] + iz * sz;
+        const cix = [ix, ix + 1, ix, ix + 1, ix, ix + 1, ix, ix + 1];
+        const ciy = [iy, iy, iy + 1, iy + 1, iy, iy, iy + 1, iy + 1];
+        const ciz = [iz, iz, iz, iz, iz + 1, iz + 1, iz + 1, iz + 1];
+        for (let c = 0; c < 8; c++) {
+          const gi = corner(cix[c], ciy[c], ciz[c]);
+          cornerIdx[c] = gi;
+          cornerVal[c] = field[gi];
+          cornerPos[c * 3] = baseX + (cix[c] - ix) * sx;
+          cornerPos[c * 3 + 1] = baseY + (ciy[c] - iy) * sy;
+          cornerPos[c * 3 + 2] = baseZ + (ciz[c] - iz) * sz;
+        }
+        for (let t = 0; t < 6; t++) {
+          const tet = tets[t];
+          const i0 = tet[0], i1 = tet[1], i2 = tet[2], i3 = tet[3];
+          const v0 = cornerVal[i0], v1 = cornerVal[i1], v2 = cornerVal[i2], v3 = cornerVal[i3];
+          const m0 = v0 < 0, m1 = v1 < 0, m2 = v2 < 0, m3 = v3 < 0;
+          const count = (m0 ? 1 : 0) + (m1 ? 1 : 0) + (m2 ? 1 : 0) + (m3 ? 1 : 0);
+          if (count === 0 || count === 4) continue;
+
+          const ids = [i0, i1, i2, i3];
+          const gid = [cornerIdx[i0], cornerIdx[i1], cornerIdx[i2], cornerIdx[i3]];
+          const vals = [v0, v1, v2, v3];
+          const ex = [cornerPos[i0 * 3], cornerPos[i1 * 3], cornerPos[i2 * 3], cornerPos[i3 * 3]];
+          const ey = [cornerPos[i0 * 3 + 1], cornerPos[i1 * 3 + 1], cornerPos[i2 * 3 + 1], cornerPos[i3 * 3 + 1]];
+          const ez = [cornerPos[i0 * 3 + 2], cornerPos[i1 * 3 + 2], cornerPos[i2 * 3 + 2], cornerPos[i3 * 3 + 2]];
+          const ins = [], outs = [];
+          for (let q = 0; q < 4; q++) (vals[q] < 0 ? ins : outs).push(q);
+
+          if (ins.length === 1 || ins.length === 3) {
+            const s = ins.length === 1 ? ins[0] : outs[0];
+            const others = ins.length === 1 ? outs : ins;
+            const q0 = others[0], q1 = others[1], q2 = others[2];
+            const v0 = edgeVertex(gid[s], gid[q0], vals[s], vals[q0], ex[s], ey[s], ez[s], ex[q0], ey[q0], ez[q0]);
+            const v1 = edgeVertex(gid[s], gid[q1], vals[s], vals[q1], ex[s], ey[s], ez[s], ex[q1], ey[q1], ez[q1]);
+            const v2 = edgeVertex(gid[s], gid[q2], vals[s], vals[q2], ex[s], ey[s], ez[s], ex[q2], ey[q2], ez[q2]);
+            if (ins.length === 1) {
+              emitTriangle(v0, v1, v2,
+                ex[s], ey[s], ez[s],
+                (ex[q0] + ex[q1] + ex[q2]) / 3,
+                (ey[q0] + ey[q1] + ey[q2]) / 3,
+                (ez[q0] + ez[q1] + ez[q2]) / 3);
+            } else {
+              emitTriangle(v0, v1, v2,
+                (ex[q0] + ex[q1] + ex[q2]) / 3,
+                (ey[q0] + ey[q1] + ey[q2]) / 3,
+                (ez[q0] + ez[q1] + ez[q2]) / 3,
+                ex[s], ey[s], ez[s]);
+            }
+          } else {
+            const a = ins[0], b = ins[1], c = outs[0], e = outs[1];
+            const v0 = edgeVertex(gid[a], gid[c], vals[a], vals[c], ex[a], ey[a], ez[a], ex[c], ey[c], ez[c]);
+            const v1 = edgeVertex(gid[b], gid[c], vals[b], vals[c], ex[b], ey[b], ez[b], ex[c], ey[c], ez[c]);
+            const v2 = edgeVertex(gid[b], gid[e], vals[b], vals[e], ex[b], ey[b], ez[b], ex[e], ey[e], ez[e]);
+            const v3 = edgeVertex(gid[a], gid[e], vals[a], vals[e], ex[a], ey[a], ez[a], ex[e], ey[e], ez[e]);
+            const inX = (ex[a] + ex[b]) / 2;
+            const inY = (ey[a] + ey[b]) / 2;
+            const inZ = (ez[a] + ez[b]) / 2;
+            const outX = (ex[c] + ex[e]) / 2;
+            const outY = (ey[c] + ey[e]) / 2;
+            const outZ = (ez[c] + ez[e]) / 2;
+            emitTriangle(v0, v1, v2, inX, inY, inZ, outX, outY, outZ);
+            emitTriangle(v0, v2, v3, inX, inY, inZ, outX, outY, outZ);
+          }
+        }
+      }
+    }
+  }
+
+  const vCount = edgeVertices.length / 3;
+  const pos = new Float32Array(edgeVertices);
+  const nor = new Float32Array(vCount * 3);
+  const nout = [0, 0, 0];
+  for (let i = 0; i < vCount; i++) {
+    const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
+    if (fn === bodySDF) bodyNormal(x, y, z, nout);
+    else suitNormal(x, y, z, nout);
+    nor[i * 3] = nout[0]; nor[i * 3 + 1] = nout[1]; nor[i * 3 + 2] = nout[2];
+  }
+  const idx = new Uint32Array(indices);
+  return { position: pos, normal: nor, index: idx, count: vCount, triangles: idx.length / 3 };
+}
+
+/* -------------------------------------------------------------------------
+   Baked ambient occlusion from the signed distance field
+   ------------------------------------------------------------------------- */
+function computeAO(sdfFn, pos, nor, count, surfaceOffset) {
+  const colors = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
+    const nx = nor[i * 3], ny = nor[i * 3 + 1], nz = nor[i * 3 + 2];
+    let occ = 0, weightSum = 0, w = 1;
+    for (let j = 1; j <= 5; j++) {
+      const h = 0.012 + j * 0.026;
+      const d = sdfFn(x + nx * h, y + ny * h, z + nz * h) - surfaceOffset;
+      occ += Math.max(0, h - d) * w;
+      weightSum += h * w;
+      w *= 0.72;
+    }
+    const ao = clamp(1.0 - 1.35 * (occ / weightSum), 0.34, 1.0);
+    colors[i * 3] = ao;
+    colors[i * 3 + 1] = ao;
+    colors[i * 3 + 2] = ao;
+  }
+  return colors;
+}
+
+function hash3(x, y, z) {
+  let n = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453123;
+  return n - Math.floor(n);
+}
+function noise3(x, y, z) {
+  const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+  let fx = x - ix, fy = y - iy, fz = z - iz;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy); fz = fz * fz * (3 - 2 * fz);
+  const n000 = hash3(ix, iy, iz), n100 = hash3(ix + 1, iy, iz);
+  const n010 = hash3(ix, iy + 1, iz), n110 = hash3(ix + 1, iy + 1, iz);
+  const n001 = hash3(ix, iy, iz + 1), n101 = hash3(ix + 1, iy, iz + 1);
+  const n011 = hash3(ix, iy + 1, iz + 1), n111 = hash3(ix + 1, iy + 1, iz + 1);
+  const nx00 = n000 + (n100 - n000) * fx, nx10 = n010 + (n110 - n010) * fx;
+  const nx01 = n001 + (n101 - n001) * fx, nx11 = n011 + (n111 - n011) * fx;
+  const nxy0 = nx00 + (nx10 - nx00) * fy, nxy1 = nx01 + (nx11 - nx01) * fy;
+  return nxy0 + (nxy1 - nxy0) * fz;
+}
+function fbm3(x, y, z) {
+  let s = 0, a = 0.533;
+  for (let i = 0; i < 4; i++) {
+    s += a * noise3(x, y, z);
+    x = x * 2.03 + 11.7; y = y * 2.03 + 5.3; z = z * 2.03 + 8.1;
+    a *= 0.5;
+  }
+  return s;
+}
+function smoothstep(a, b, v) {
+  const t = clamp((v - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function segDist2JS(px, py, ax, ay, bx, by) {
+  const pax = px - ax, pay = py - ay;
+  const bax = bx - ax, bay = by - ay;
+  const h = clamp((pax * bax + pay * bay) / (bax * bax + bay * bay), 0, 1);
+  const dx = pax - bax * h, dy = pay - bay * h;
+  return Math.hypot(dx, dy);
+}
+function computeSkinColors(pos, nor, count) {
+  const colors = computeAO(bodySDF, pos, nor, count, 0.0);
+  for (let i = 0; i < count; i++) {
+    const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
+    const ao = colors[i * 3];
+    const n1 = fbm3(x * 5.2, y * 5.2, z * 5.2);
+    const n2 = fbm3(x * 23.0 + 4.1, y * 23.0 + 1.7, z * 23.0 + 8.3);
+    let tr = 0.970 + (n1 - 0.5) * 0.10 + (n2 - 0.5) * 0.045;
+    let tg = 0.970 + (n1 - 0.5) * 0.08 + (n2 - 0.5) * 0.032;
+    let tb = 0.970 + (n1 - 0.5) * 0.07 + (n2 - 0.5) * 0.024;
+    tr *= 1.0 + (1.0 - ao) * 0.08;
+    tg *= 1.0 - (1.0 - ao) * 0.05;
+    tb *= 1.0 - (1.0 - ao) * 0.07;
+
+    const backMask = smoothstep(0.02, 0.10, -z);
+    const buttMask = backMask * smoothstep(-0.18, -0.02, y) * (1.0 - smoothstep(0.24, 0.36, y));
+    const foldD = segDist2JS(x, y, 0.030, -0.100, 0.240, -0.040);
+    const fold = Math.exp(-(foldD * foldD) / (0.030 * 0.030)) * backMask;
+    tr *= 1.0 - 0.10 * fold;
+    tg *= 1.0 - 0.18 * fold;
+    tb *= 1.0 - 0.20 * fold;
+    const above = Math.exp(-((foldD - 0.060) * (foldD - 0.060)) / (0.036 * 0.036)) * buttMask;
+    tr *= 1.0 + 0.045 * above;
+    tg *= 1.0 + 0.032 * above;
+    tb *= 1.0 + 0.022 * above;
+    const cleft = Math.exp(-(x * x) / (0.038 * 0.038)) * backMask * (1.0 - smoothstep(0.22, 0.34, y));
+    tr *= 1.0 - 0.08 * cleft;
+    tg *= 1.0 - 0.14 * cleft;
+    tb *= 1.0 - 0.15 * cleft;
+    const cleftWall = Math.exp(-((Math.abs(x) - 0.046) * (Math.abs(x) - 0.046)) / (0.024 * 0.024)) * backMask * (1.0 - smoothstep(0.20, 0.32, y));
+    tr *= 1.0 - 0.09 * cleftWall;
+    tg *= 1.0 - 0.16 * cleftWall;
+    tb *= 1.0 - 0.17 * cleftWall;
+    const cheek = Math.exp(-((Math.abs(x) - 0.145) * (Math.abs(x) - 0.145)) / (0.095 * 0.095)) * buttMask;
+    tr *= 1.0 + 0.030 * cheek;
+    tg *= 1.0 + 0.018 * cheek;
+    tb *= 1.0 + 0.010 * cheek;
+
+    colors[i * 3] = ao * tr;
+    colors[i * 3 + 1] = ao * tg;
+    colors[i * 3 + 2] = ao * tb;
+  }
+  return colors;
+}
+
+/* -------------------------------------------------------------------------
+   Scene
+   ------------------------------------------------------------------------- */
+const stage = document.getElementById('stage');
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+renderer.setClearColor(0x000000, 0);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+
+function createStudioEnvironment() {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 256;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0.00, '#8293a8');
+  g.addColorStop(0.36, '#56514d');
+  g.addColorStop(0.70, '#2b2522');
+  g.addColorStop(1.00, '#171311');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 256);
+
+  function softbox(cx, cy, rx, ry, color, strength) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(rx, ry);
+    const rg = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    rg.addColorStop(0, color);
+    rg.addColorStop(0.45, color);
+    rg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalAlpha = strength;
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.arc(0, 0, 1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+  softbox(128, 64, 96, 42, '#fff1e2', 0.95);
+  softbox(390, 92, 62, 80, '#c8ddff', 0.55);
+  softbox(300, 210, 150, 34, '#ffb98e', 0.30);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const env = pmrem.fromEquirectangular(tex).texture;
+  tex.dispose();
+  pmrem.dispose();
+  return env;
+}
+scene.environment = createStudioEnvironment();
+
+const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 20);
+const target = new THREE.Vector3(0, 0.18, 0);
+let cameraDistance = 2.0;
+
+const hemi = new THREE.HemisphereLight(0xb9c9dc, 0x5a3b2e, 0.15);
+scene.add(hemi);
+
+const key = new THREE.DirectionalLight(0xffe6d1, 2.5);
+key.position.set(-2.0, 3.0, 3.0);
+key.castShadow = true;
+key.shadow.mapSize.set(1024, 1024);
+key.shadow.camera.near = 0.5;
+key.shadow.camera.far = 9;
+key.shadow.camera.left = -1.45;
+key.shadow.camera.right = 1.45;
+key.shadow.camera.top = 1.55;
+key.shadow.camera.bottom = -1.55;
+key.shadow.bias = -0.00015;
+key.shadow.normalBias = 0.055;
+key.shadow.radius = 4;
+scene.add(key);
+
+const fill = new THREE.DirectionalLight(0x9db7d8, 0.45);
+fill.position.set(3.0, 1.2, 1.5);
+scene.add(fill);
+
+const rim = new THREE.DirectionalLight(0xffcbb0, 3.2);
+rim.position.set(-3.0, 2.5, -2.2);
+scene.add(rim);
+
+const backFill = new THREE.DirectionalLight(0x8fa8cc, 0.55);
+backFill.position.set(2.0, 1.0, -2.0);
+scene.add(backFill);
+
+const bounce = new THREE.DirectionalLight(0xc08a65, 0.25);
+bounce.position.set(-0.8, -2.4, 0.5);
+scene.add(bounce);
+
+// Geometry
+const bodyBounds = { min: [-0.38, Y_BOTTOM - 0.01, -0.36], max: [0.38, Y_TOP + 0.01, 0.29] };
+const bodyData = polygonize(bodySDF, bodyBounds, 0.0108);
+const bodyGeo = new THREE.BufferGeometry();
+bodyGeo.setAttribute('position', new THREE.BufferAttribute(bodyData.position, 3));
+bodyGeo.setAttribute('normal', new THREE.BufferAttribute(bodyData.normal, 3));
+bodyGeo.setAttribute('color', new THREE.BufferAttribute(computeSkinColors(bodyData.position, bodyData.normal, bodyData.count), 3));
+bodyGeo.setIndex(new THREE.BufferAttribute(bodyData.index, 1));
+
+const pokeUniforms = {
+  uPokePos: { value: new THREE.Vector3(0, 0, 0) },
+  uPokeAge: { value: 10 },
+  uPokeAmp: { value: 0.120 },
+  uPokeRadius: { value: 0.185 }
+};
+
+const POKE_GLSL = `
+uniform vec3 uPokePos;
+uniform float uPokeAge;
+uniform float uPokeAmp;
+uniform float uPokeRadius;
+
+float pokeAmount(vec3 p) {
+  float dist = distance(p, uPokePos);
+  float fall = 1.0 - smoothstep(0.0, uPokeRadius, dist);
+  fall = fall * fall * (3.0 - 2.0 * fall);
+  float env = exp(-uPokeAge * 3.6) * smoothstep(0.0, 0.045, uPokeAge);
+  return -uPokeAmp * fall * env * cos(uPokeAge * 18.0);
+}
+`;
+
+function addPokeUniforms(shader) {
+  shader.uniforms.uPokePos = pokeUniforms.uPokePos;
+  shader.uniforms.uPokeAge = pokeUniforms.uPokeAge;
+  shader.uniforms.uPokeAmp = pokeUniforms.uPokeAmp;
+  shader.uniforms.uPokeRadius = pokeUniforms.uPokeRadius;
+}
+
+function patchSkinMaterial(mat) {
+  mat.onBeforeCompile = (shader) => {
+    addPokeUniforms(shader);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+        ${POKE_GLSL}`)
+      .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>
+        {
+          float pa = pokeAmount(position);
+          vec3 toPoke = uPokePos - position;
+          vec3 tang = toPoke - objectNormal * dot(toPoke, objectNormal);
+          float tl = length(tang);
+          if (tl > 1e-5) objectNormal = normalize(objectNormal + (tang / tl) * (-pa) * 6.0);
+        }`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        transformed += normal * pokeAmount(position);`);
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        diffuseColor.rgb *= mix(vec3(1.035, 0.885, 0.845), vec3(1.0), vColor.r);`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        roughnessFactor = clamp(roughnessFactor + (1.0 - vColor.r) * 0.06, 0.30, 0.88);`)
+      .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
+        {
+          vec3 V = normalize(vViewPosition);
+          float fres = pow(1.0 - clamp(dot(normal, V), 0.0, 1.0), 3.0);
+          totalEmissiveRadiance += vec3(0.145, 0.022, 0.010) * fres * (0.55 + 0.45 * vColor.r);
+        }`)
+      .replace('#include <lights_physical_pars_fragment>', `#include <lights_physical_pars_fragment>
+        void RE_Direct_Skin( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+          RE_Direct_Physical( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+          float ndl = dot( geometryNormal, directLight.direction );
+          float wrap = clamp( ( ndl + 0.52 ) / 1.52, 0.0, 1.0 );
+          float back = pow( clamp( 1.0 - dot( geometryNormal, geometryViewDir ), 0.0, 1.0 ), 2.0 );
+          vec3 sss = vec3( 0.48, 0.095, 0.035 ) * wrap * ( 0.38 + 0.62 * back );
+          reflectedLight.directDiffuse += directLight.color * material.diffuseColor * sss * 0.31;
+        }
+        #undef RE_Direct
+        #define RE_Direct RE_Direct_Skin`);
+  };
+  mat.customProgramCacheKey = () => 'skin-procedural-v1';
+}
+
+function patchFabricMaterial(mat) {
+  mat.onBeforeCompile = (shader) => {
+    addPokeUniforms(shader);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+        ${POKE_GLSL}`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        transformed += normal * pokeAmount(position);`);
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        diffuseColor.rgb *= mix(0.72, 1.0, vColor.r);`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        roughnessFactor = clamp(roughnessFactor + (1.0 - vColor.r) * 0.04, 0.28, 0.78);`);
+  };
+  mat.customProgramCacheKey = () => 'fabric-procedural-v2';
+}
+
+const skinMat = new THREE.MeshPhysicalMaterial({
+  color: 0xbb8871,
+  roughness: 0.50,
+  metalness: 0.0,
+  vertexColors: true,
+  sheen: 0.55,
+  sheenColor: new THREE.Color(0xcf8f79),
+  sheenRoughness: 0.85,
+  clearcoat: 0.04,
+  clearcoatRoughness: 0.72,
+  specularIntensity: 0.62,
+  specularColor: new THREE.Color(0xffd7c8),
+  envMapIntensity: 0.50,
+  side: THREE.FrontSide
+});
+patchSkinMaterial(skinMat);
+const bodyMesh = new THREE.Mesh(bodyGeo, skinMat);
+bodyMesh.castShadow = true;
+bodyMesh.receiveShadow = true;
+scene.add(bodyMesh);
+
+// Swimwear
+const suitBounds = { min: [-0.35, -0.20, -0.34], max: [0.35, 0.24, 0.27] };
+const suitData = polygonize(suitSDF, suitBounds, 0.0055);
+const suitGeo = new THREE.BufferGeometry();
+suitGeo.setAttribute('position', new THREE.BufferAttribute(suitData.position, 3));
+suitGeo.setAttribute('normal', new THREE.BufferAttribute(suitData.normal, 3));
+suitGeo.setAttribute('color', new THREE.BufferAttribute(computeAO(bodySDF, suitData.position, suitData.normal, suitData.count, 0.009), 3));
+suitGeo.setIndex(new THREE.BufferAttribute(suitData.index, 1));
+const suitMat = new THREE.MeshPhysicalMaterial({
+  color: 0x1b3d45,
+  roughness: 0.38,
+  metalness: 0.0,
+  vertexColors: true,
+  sheen: 0.62,
+  sheenColor: new THREE.Color(0x6c9aa2),
+  sheenRoughness: 0.52,
+  clearcoat: 0.14,
+  clearcoatRoughness: 0.48,
+  envMapIntensity: 0.58,
+  side: THREE.FrontSide
+});
+patchFabricMaterial(suitMat);
+const suitMesh = new THREE.Mesh(suitGeo, suitMat);
+suitMesh.castShadow = true;
+suitMesh.receiveShadow = true;
+scene.add(suitMesh);
+
+// Frame the actual fragment, with equal breathing room on every side.
+let halfHeight = 0.6, halfSpan = 0.4;
+{
+  const p = bodyData.position;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < p.length; i += 3) {
+    minX = Math.min(minX, p[i]); maxX = Math.max(maxX, p[i]);
+    minY = Math.min(minY, p[i + 1]); maxY = Math.max(maxY, p[i + 1]);
+    minZ = Math.min(minZ, p[i + 2]); maxZ = Math.max(maxZ, p[i + 2]);
+  }
+  target.y = (minY + maxY) / 2;
+  halfHeight = (maxY - minY) / 2;
+  halfSpan = Math.max((maxX - minX) / 2, (maxZ - minZ) / 2);
+}
+
+// Orbit interaction
+let yaw = 2.62, pitch = 0.12;
+let yawTarget = yaw, pitchTarget = pitch;
+const PITCH_MIN = -0.55, PITCH_MAX = 1.05;
+let autoOrbit = false;
+const VIEW_PRESETS = {
+  orbit: { yaw: 2.62, pitch: 0.12 },
+  front: { yaw: 0.0, pitch: 0.05 },
+  back: { yaw: Math.PI, pitch: 0.08 },
+  left: { yaw: -Math.PI / 2, pitch: 0.08 },
+  right: { yaw: Math.PI / 2, pitch: 0.08 }
+};
+window.addEventListener('message', (event) => {
+  const data = event.data;
+  if (!data || data.type !== 'bench-view') return;
+  const preset = VIEW_PRESETS[data.view] || VIEW_PRESETS.orbit;
+  yawTarget = preset.yaw;
+  pitchTarget = clamp(preset.pitch, PITCH_MIN, PITCH_MAX);
+  autoOrbit = data.view === 'orbit';
+});
+let dragging = false;
+let lastX = 0, lastY = 0;
+let downX = 0, downY = 0, downT = 0;
+let pokeStart = -10;
+const canvas = renderer.domElement;
+const raycaster = new THREE.Raycaster();
+const pointerNDC = new THREE.Vector2();
+
+function placeCamera() {
+  const cp = Math.cos(pitchTarget);
+  camera.position.set(
+    cameraDistance * cp * Math.sin(yawTarget),
+    target.y + cameraDistance * Math.sin(pitchTarget),
+    cameraDistance * cp * Math.cos(yawTarget)
+  );
+  camera.lookAt(target);
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (!e.isPrimary) return;
+  if (e.button !== 0 && e.pointerType === 'mouse') return;
+  dragging = true;
+  autoOrbit = false;
+  lastX = downX = e.clientX;
+  lastY = downY = e.clientY;
+  downT = performance.now();
+  canvas.setPointerCapture(e.pointerId);
+  canvas.classList.add('dragging');
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  yawTarget -= dx * 0.008;
+  pitchTarget = clamp(pitchTarget + dy * 0.006, PITCH_MIN, PITCH_MAX);
+});
+function endDrag(e) {
+  if (!dragging) return;
+  dragging = false;
+  canvas.classList.remove('dragging');
+  if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+}
+function pokeAt(e) {
+  const rect = canvas.getBoundingClientRect();
+  pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointerNDC, camera);
+  const hits = raycaster.intersectObjects([bodyMesh, suitMesh], false);
+  if (!hits.length) return;
+  pokeUniforms.uPokePos.value.copy(hits[0].point);
+  pokeStart = clock.elapsedTime;
+}
+function onPointerUp(e) {
+  if (!dragging) return;
+  const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
+  const held = performance.now() - downT;
+  if (moved < 7 && held < 550) pokeAt(e);
+  endDrag(e);
+}
+canvas.addEventListener('pointerup', onPointerUp);
+canvas.addEventListener('pointercancel', endDrag);
+canvas.addEventListener('wheel', (e) => e.preventDefault(), { passive: false });
+
+function resize() {
+  const w = Math.max(1, stage.clientWidth);
+  const h = Math.max(1, stage.clientHeight);
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  // Keep the whole fragment comfortably in frame at any aspect ratio.
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const fitH = (halfHeight * 1.10) / Math.tan(vFov / 2);
+  const fitW = (halfSpan * 1.10) / (Math.tan(vFov / 2) * camera.aspect);
+  cameraDistance = Math.max(fitH, fitW);
+  placeCamera();
+}
+new ResizeObserver(resize).observe(stage);
+resize();
+
+const clock = new THREE.Clock();
+renderer.shadowMap.autoUpdate = false;
+renderer.shadowMap.needsUpdate = true;
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  pokeUniforms.uPokeAge.value = clock.elapsedTime - pokeStart;
+  if (autoOrbit && !dragging) yawTarget += dt * 0.15;
+  const damp = 1 - Math.pow(0.0005, dt);
+  yaw += (yawTarget - yaw) * damp;
+  pitch += (pitchTarget - pitch) * damp;
+  const cp = Math.cos(pitch);
+  camera.position.set(
+    cameraDistance * cp * Math.sin(yaw),
+    target.y + cameraDistance * Math.sin(pitch),
+    cameraDistance * cp * Math.cos(yaw)
+  );
+  camera.lookAt(target);
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
