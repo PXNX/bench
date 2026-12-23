@@ -392,12 +392,12 @@ function computeAO(sdfFn, pos, nor, count, surfaceOffset) {
     const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
     const nx = nor[i * 3], ny = nor[i * 3 + 1], nz = nor[i * 3 + 2];
     let occ = 0, weightSum = 0, w = 1;
-    for (let j = 1; j <= 5; j++) {
-      const h = 0.012 + j * 0.026;
+    for (let j = 1; j <= 4; j++) {
+      const h = 0.014 + j * 0.031;
       const d = sdfFn(x + nx * h, y + ny * h, z + nz * h) - surfaceOffset;
       occ += Math.max(0, h - d) * w;
       weightSum += h * w;
-      w *= 0.72;
+      w *= 0.68;
     }
     const ao = clamp(1.0 - 1.35 * (occ / weightSum), 0.34, 1.0);
     colors[i * 3] = ao;
@@ -588,7 +588,7 @@ scene.add(bounce);
 
 // Geometry
 const bodyBounds = { min: [-0.38, Y_BOTTOM - 0.01, -0.36], max: [0.38, Y_TOP + 0.01, 0.29] };
-const bodyData = polygonize(bodySDF, bodyBounds, 0.0108);
+const bodyData = polygonize(bodySDF, bodyBounds, 0.0115);
 const bodyGeo = new THREE.BufferGeometry();
 bodyGeo.setAttribute('position', new THREE.BufferAttribute(bodyData.position, 3));
 bodyGeo.setAttribute('normal', new THREE.BufferAttribute(bodyData.normal, 3));
@@ -675,14 +675,8 @@ function patchFabricMaterial(mat) {
         ${POKE_GLSL}`)
       .replace('#include <begin_vertex>', `#include <begin_vertex>
         transformed += normal * pokeAmount(position);`);
-
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <color_fragment>', `#include <color_fragment>
-        diffuseColor.rgb *= mix(0.72, 1.0, vColor.r);`)
-      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-        roughnessFactor = clamp(roughnessFactor + (1.0 - vColor.r) * 0.04, 0.28, 0.78);`);
   };
-  mat.customProgramCacheKey = () => 'fabric-procedural-v2';
+  mat.customProgramCacheKey = () => 'fabric-procedural-v3';
 }
 
 const skinMat = new THREE.MeshPhysicalMaterial({
@@ -708,17 +702,15 @@ scene.add(bodyMesh);
 
 // Swimwear
 const suitBounds = { min: [-0.35, -0.20, -0.34], max: [0.35, 0.24, 0.27] };
-const suitData = polygonize(suitSDF, suitBounds, 0.0055);
+const suitData = polygonize(suitSDF, suitBounds, 0.0075);
 const suitGeo = new THREE.BufferGeometry();
 suitGeo.setAttribute('position', new THREE.BufferAttribute(suitData.position, 3));
 suitGeo.setAttribute('normal', new THREE.BufferAttribute(suitData.normal, 3));
-suitGeo.setAttribute('color', new THREE.BufferAttribute(computeAO(bodySDF, suitData.position, suitData.normal, suitData.count, 0.009), 3));
 suitGeo.setIndex(new THREE.BufferAttribute(suitData.index, 1));
 const suitMat = new THREE.MeshPhysicalMaterial({
   color: 0x1b3d45,
   roughness: 0.38,
   metalness: 0.0,
-  vertexColors: true,
   sheen: 0.62,
   sheenColor: new THREE.Color(0x6c9aa2),
   sheenRoughness: 0.52,
@@ -852,6 +844,7 @@ resize();
 const clock = new THREE.Clock();
 renderer.shadowMap.autoUpdate = false;
 renderer.shadowMap.needsUpdate = true;
+let readySent = false;
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
@@ -868,6 +861,10 @@ function animate() {
   );
   camera.lookAt(target);
   renderer.render(scene, camera);
+  if (!readySent) {
+    readySent = true;
+    if (window.parent !== window) window.parent.postMessage({ type: 'bench-ready' }, '*');
+  }
 }
 animate();
 </script>
