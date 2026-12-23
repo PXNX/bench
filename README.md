@@ -2,6 +2,8 @@
 
 Interactive benchmark display for **SubQ Savant 1.4 Free**.
 
+Live: <https://bench-roan.vercel.app/>
+
 - `index.html` — bench shell with the model name and a result view selector.
 - `buttocks.html` — self-contained Three.js lower-body anatomy component (400 × 400 embeddable).
 
